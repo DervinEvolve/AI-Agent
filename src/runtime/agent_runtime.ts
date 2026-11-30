@@ -1,4 +1,5 @@
 import { ActionDecoder, type Citation } from './action_decoder';
+import { prepareAudioInputs, type AudioInputConfig, type AudioInputPart } from './audio';
 import type { ObservedRecord } from './evidence_validator';
 import { Finalizer, type TaskContract } from './finalizer';
 import { ObservationStore } from './observation_store';
@@ -41,6 +42,8 @@ export interface HostConfig {
   deadline_ms?: number;
   finalization_reserve_ms?: number;
   preview_limit?: number;
+  audio?: AudioInputConfig;
+  audioInputs?: readonly AudioInputPart[];
 }
 
 export interface RunReport {
@@ -147,6 +150,28 @@ export class AgentRuntime {
       };
     };
 
+    let effectiveTask = task;
+    if (hostConfig.audio?.enabled) {
+      const audioResult = await prepareAudioInputs(
+        hostConfig.audio,
+        hostConfig.audioInputs ?? [],
+      );
+      if (!audioResult.ok) {
+        reasons.push(audioResult.reason);
+        return buildReport(
+          'incomplete',
+          `Audio transcription stopped before inference: ${audioResult.reason}.`,
+        );
+      }
+      if (audioResult.renderedTranscripts.length > 0) {
+        effectiveTask = `${task}
+
+${audioResult.renderedTranscripts.join('
+
+')}`;
+      }
+    }
+
     while (turns < maxTurns && steps < maxSteps) {
       if (hostConfig.max_tokens !== undefined) {
         if (unknownUsageSeen || knownTokens >= hostConfig.max_tokens) {
@@ -163,7 +188,7 @@ export class AgentRuntime {
 
       const ledgerSnap = ledger.getSnapshot();
       const rendered = contextManager.render(
-        task,
+        effectiveTask,
         {
           instructions: 'Use registered tools and cite call_id evidence.',
           step: steps,
