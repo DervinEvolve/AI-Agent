@@ -1,0 +1,11 @@
+export type { AgentProfileConfig, AgentProfile, ProfileRecord, OmittedMount, MountServiceConfig, Posture } from './build_profile';
+export { buildProfile, runProfile, profileRecordDigest } from './build_profile';
+export type { ProfileName } from './definitions';
+export { PROFILE_DEFINITIONS, PROFILE_VERSION, definitionDigest, isProfileName } from './definitions';
+export type { CompatibilityMatrix, MatrixRecord, MatrixStatus, MatrixInputs } from './compatibility_matrix';
+export { generateCompatibilityMatrix, digestMatrixBody } from './compatibility_matrix';
+export { runProfileCli, loadTrustedHostConfig, assessLiveTrial, verifyLocalhostFixture, describeCredential } from './cli';
+export type { TerminalEnvelope, LiveTrialAssessment, FixtureReplayResult, CliIo, RunProfileCliDeps } from './cli';
+export { sharedStartupValidation, SHARED_STARTUP_VALIDATOR_ID } from './startup_validation';
+export { INSPECTED_SOURCE_SHA, MOUNT_CATALOG, mountCodePresence } from './mount_catalog';
+export type { MountName } from './mount_catalog';
