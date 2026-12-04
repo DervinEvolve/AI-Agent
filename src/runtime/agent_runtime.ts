@@ -9,6 +9,7 @@ import {
   type ToolSchemaLike,
   type TranscriptEntry,
 } from './runtime_context';
+import { createAdmissionOwner, type AdmissionConfig, type ReservationHandle } from './admission/index';
 
 export interface UsageInfo {
   tokens?: number;
@@ -41,6 +42,7 @@ export interface HostConfig {
   deadline_ms?: number;
   finalization_reserve_ms?: number;
   preview_limit?: number;
+  admission?: AdmissionConfig;
 }
 
 export interface RunReport {
@@ -95,6 +97,15 @@ export class AgentRuntime {
     const deadlineMs = hostConfig.deadline_ms;
     const reserveMs = hostConfig.finalization_reserve_ms ?? 50;
 
+    const owner = createAdmissionOwner(hostConfig.admission, {
+      maxSteps,
+      maxTurns,
+      maxTokens: hostConfig.max_tokens,
+      maxCost: hostConfig.max_cost,
+      deadlineMs,
+      reserveMs,
+    });
+
     const store = new ObservationStore(hostConfig.preview_limit ?? 256);
     const classifier = hostConfig.classifier ?? new OutcomeClassifier();
     const ledger = new RecoveryLedger();
@@ -147,17 +158,38 @@ export class AgentRuntime {
       };
     };
 
+    const syncUsage = (): void => {
+      if (!owner) return;
+      const s = owner.snapshot();
+      knownTokens = s.known.tokens;
+      knownCost = s.known.cost;
+      unknownUsageSeen = s.unknownUsage;
+    };
+
+    const refuse = (raw: string): RunReport => {
+      const reason = raw === 'unknown_usage' ? 'unknown_usage_under_cap' : raw;
+      reasons.push(reason);
+      if (reason === 'deadline_exceeded') return buildReport('incomplete', 'Deadline exceeded.');
+      const costy = reason === 'cost_cap_exhausted' || (hostConfig.max_tokens === undefined && hostConfig.max_cost !== undefined);
+      return buildReport('incomplete', costy ? 'Cost cap reached before completion.' : 'Budget cap reached before completion.');
+    };
+
     while (turns < maxTurns && steps < maxSteps) {
-      if (hostConfig.max_tokens !== undefined) {
-        if (unknownUsageSeen || knownTokens >= hostConfig.max_tokens) {
-          reasons.push(unknownUsageSeen ? 'unknown_usage_under_cap' : 'token_cap_exhausted');
-          return buildReport('incomplete', 'Budget cap reached before completion.');
+      if (owner) {
+        const pre = owner.precheck();
+        if (pre) return refuse(pre);
+      } else {
+        if (hostConfig.max_tokens !== undefined) {
+          if (unknownUsageSeen || knownTokens >= hostConfig.max_tokens) {
+            reasons.push(unknownUsageSeen ? 'unknown_usage_under_cap' : 'token_cap_exhausted');
+            return buildReport('incomplete', 'Budget cap reached before completion.');
+          }
         }
-      }
-      if (hostConfig.max_cost !== undefined) {
-        if (unknownUsageSeen || knownCost >= hostConfig.max_cost) {
-          reasons.push(unknownUsageSeen ? 'unknown_usage_under_cap' : 'cost_cap_exhausted');
-          return buildReport('incomplete', 'Cost cap reached before completion.');
+        if (hostConfig.max_cost !== undefined) {
+          if (unknownUsageSeen || knownCost >= hostConfig.max_cost) {
+            reasons.push(unknownUsageSeen ? 'unknown_usage_under_cap' : 'cost_cap_exhausted');
+            return buildReport('incomplete', 'Cost cap reached before completion.');
+          }
         }
       }
 
@@ -182,7 +214,12 @@ export class AgentRuntime {
       }
 
       let remainingWaitMs: number | undefined;
-      if (deadlineMs !== undefined) {
+      if (owner) {
+        remainingWaitMs = owner.remainingWaitMs();
+        if (remainingWaitMs !== undefined && remainingWaitMs <= 0) {
+          return refuse('deadline_exceeded');
+        }
+      } else if (deadlineMs !== undefined) {
         remainingWaitMs = deadlineMs - (Date.now() - startTime) - reserveMs;
         if (remainingWaitMs <= 0) {
           reasons.push('deadline_exceeded');
@@ -191,6 +228,13 @@ export class AgentRuntime {
       }
 
       turns += 1;
+      let handle: ReservationHandle | undefined;
+      if (owner) {
+        owner.record('turns');
+        const acq = owner.tryAcquire('inference', owner.inferenceBounds());
+        if (!acq.ok) return refuse(acq.reason);
+        handle = acq.handle;
+      }
       let completionResult: { response: unknown; usage?: UsageInfo };
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -218,6 +262,10 @@ export class AgentRuntime {
           settled = true;
         }
       } catch {
+        if (owner && handle) {
+          owner.fail(handle);
+          syncUsage();
+        }
         reasons.push('complete_timeout_or_error');
         return buildReport('incomplete', 'Model completion timed out or failed.');
       } finally {
@@ -226,7 +274,10 @@ export class AgentRuntime {
         }
       }
 
-      if (!completionResult.usage) {
+      if (owner && handle) {
+        owner.settle(handle, completionResult.usage);
+        syncUsage();
+      } else if (!completionResult.usage) {
         if (hostConfig.max_tokens !== undefined || hostConfig.max_cost !== undefined) {
           unknownUsageSeen = true;
         }
@@ -294,6 +345,7 @@ export class AgentRuntime {
       }
 
       steps += 1;
+      if (owner) owner.record('steps');
       callCounter += 1;
       const callId = `call_${callCounter}`;
 
