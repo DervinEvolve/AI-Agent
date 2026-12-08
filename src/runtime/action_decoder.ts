@@ -5,6 +5,43 @@ export interface Citation {
   call_id?: string;
 }
 
+export interface ProviderToolCall {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+export interface NativeEnvelopeDecodeOptions {
+  maxToolCalls?: number;
+  batchDispatcherEnabled?: boolean;
+}
+
+export interface DecodedNativeCall {
+  providerToolCallId: string;
+  toolName: string;
+  arguments: Record<string, unknown> | null;
+  validForDispatch: boolean;
+  validationError?: string;
+}
+
+export type DecodedNativeEnvelope =
+  | { kind: 'rejected'; reason: string }
+  | {
+      kind: 'native_tool_calls';
+      calls: DecodedNativeCall[];
+      rawToolCalls: ProviderToolCall[];
+      reasoning_details?: unknown;
+      content: string | null;
+    }
+  | {
+      kind: 'legacy';
+      action: DecodedAction;
+      reasoning_details?: unknown;
+    };
+
 export type DecodedAction =
   | { kind: 'rejected'; reason: string }
   | {
@@ -188,5 +225,154 @@ export class ActionDecoder {
     }
 
     return { kind: 'rejected', reason: 'unknown_action_kind' };
+  }
+
+  decodeNativeEnvelope(
+    response: unknown,
+    toolSchemas: ToolSchemaLike[],
+    options: NativeEnvelopeDecodeOptions = {},
+  ): DecodedNativeEnvelope {
+    if (response === null || typeof response !== 'object' || Array.isArray(response)) {
+      return { kind: 'rejected', reason: 'malformed_response' };
+    }
+
+    const obj = response as Record<string, unknown>;
+    const hasToolCalls = 'tool_calls' in obj && obj.tool_calls !== undefined && obj.tool_calls !== null;
+    const hasLegacyFields =
+      'kind' in obj || 'actions' in obj || 'toolName' in obj;
+
+    if (!hasToolCalls) {
+      const action = this.decode(obj, toolSchemas);
+      if (action.kind === 'rejected') {
+        return action;
+      }
+      const result: DecodedNativeEnvelope = { kind: 'legacy', action };
+      if ('reasoning_details' in obj && obj.reasoning_details !== undefined) {
+        result.reasoning_details = obj.reasoning_details;
+      }
+      return result;
+    }
+
+    if (hasLegacyFields) {
+      return { kind: 'rejected', reason: 'competing_action_envelopes' };
+    }
+
+    if (!Array.isArray(obj.tool_calls) || obj.tool_calls.length === 0) {
+      return { kind: 'rejected', reason: 'empty_tool_calls' };
+    }
+
+    const maxToolCalls = options.maxToolCalls ?? 1;
+    const batchEnabled = options.batchDispatcherEnabled === true;
+
+    if (obj.tool_calls.length > 1 && !batchEnabled) {
+      return { kind: 'rejected', reason: 'multi_action_not_allowed' };
+    }
+    if (obj.tool_calls.length > maxToolCalls) {
+      return { kind: 'rejected', reason: 'tool_call_limit_exceeded' };
+    }
+
+    const seenIds = new Set<string>();
+    const rawToolCalls: ProviderToolCall[] = [];
+    const calls: DecodedNativeCall[] = [];
+
+    for (const member of obj.tool_calls) {
+      if (member === null || typeof member !== 'object' || Array.isArray(member)) {
+        return { kind: 'rejected', reason: 'malformed_tool_call' };
+      }
+      const m = member as Record<string, unknown>;
+      if (typeof m.id !== 'string' || m.id.trim().length === 0) {
+        return { kind: 'rejected', reason: 'empty_tool_call_id' };
+      }
+      if (seenIds.has(m.id)) {
+        return { kind: 'rejected', reason: 'duplicate_tool_call_id' };
+      }
+      seenIds.add(m.id);
+
+      if (m.type !== 'function') {
+        return { kind: 'rejected', reason: 'invalid_tool_call_type' };
+      }
+
+      if (m.function === null || typeof m.function !== 'object' || Array.isArray(m.function)) {
+        return { kind: 'rejected', reason: 'malformed_tool_function' };
+      }
+      const fn = m.function as Record<string, unknown>;
+      if (typeof fn.name !== 'string' || fn.name.length === 0) {
+        return { kind: 'rejected', reason: 'missing_tool_name' };
+      }
+      if (typeof fn.arguments !== 'string') {
+        return { kind: 'rejected', reason: 'invalid_arguments_string' };
+      }
+
+      let parsedArgs: unknown;
+      try {
+        parsedArgs = JSON.parse(fn.arguments);
+      } catch {
+        return { kind: 'rejected', reason: 'malformed_arguments_json' };
+      }
+      if (parsedArgs === null || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) {
+        return { kind: 'rejected', reason: 'invalid_arguments_object' };
+      }
+
+      rawToolCalls.push({
+        id: m.id,
+        type: 'function',
+        function: {
+          name: fn.name,
+          arguments: fn.arguments,
+        },
+      });
+
+      const schema = toolSchemas.find((s) => s.name === fn.name);
+      if (!schema) {
+        calls.push({
+          providerToolCallId: m.id,
+          toolName: fn.name,
+          arguments: null,
+          validForDispatch: false,
+          validationError: `unknown_tool:${fn.name}`,
+        });
+        continue;
+      }
+
+      const jsonSchema = schema.inputSchema ?? schema.parameters;
+      if (jsonSchema) {
+        const valid = validateAgainstSubsetSchema(parsedArgs, jsonSchema);
+        if (!valid.ok) {
+          calls.push({
+            providerToolCallId: m.id,
+            toolName: fn.name,
+            arguments: null,
+            validForDispatch: false,
+            validationError: `schema_invalid:${valid.reason}`,
+          });
+          continue;
+        }
+      }
+
+      calls.push({
+        providerToolCallId: m.id,
+        toolName: fn.name,
+        arguments: parsedArgs as Record<string, unknown>,
+        validForDispatch: true,
+      });
+    }
+
+    const content =
+      typeof obj.content === 'string'
+        ? obj.content
+        : obj.content === null || obj.content === undefined
+          ? null
+          : null;
+
+    const out: DecodedNativeEnvelope = {
+      kind: 'native_tool_calls',
+      calls,
+      rawToolCalls,
+      content,
+    };
+    if ('reasoning_details' in obj && obj.reasoning_details !== undefined) {
+      out.reasoning_details = obj.reasoning_details;
+    }
+    return out;
   }
 }
