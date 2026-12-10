@@ -1,30 +1,34 @@
-/**
- * Request serializer helper providing deterministic JSON serialization
- * for model transport requests.
- */
+export interface ChatCompletionMessage {
+  role: string;
+  content?: string | null;
+  tool_calls?: unknown;
+  reasoning_details?: unknown;
+  tool_call_id?: string;
+  [key: string]: unknown;
+}
 
 export interface ChatCompletionPayload {
   model?: string;
-  messages: Array<Record<string, unknown>>;
-  tools?: Array<Record<string, unknown>>;
+  messages: ChatCompletionMessage[];
+  tools?: unknown[];
   tool_choice?: unknown;
+  temperature?: number;
   max_tokens?: number;
   max_completion_tokens?: number;
-  temperature?: number;
   response_format?: unknown;
   stream?: boolean;
   [key: string]: unknown;
 }
 
 /**
- * Serializes a chat completion request payload to UTF-8 Buffer.
- * Preserves exact JSON stringification representation without wrapper overhead.
+ * Serializes a chat completion request payload to UTF-8 JSON bytes without
+ * mutating or scrubbing assistant `tool_calls`, `reasoning_details`, or
+ * tool-result pairing fields.
  */
-export function serializeChatCompletionRequest(payload: unknown): Buffer {
+export function serializeChatCompletionRequest(payload: ChatCompletionPayload): Buffer {
   return Buffer.from(JSON.stringify(payload), 'utf8');
 }
 
-/**
- * Pure standalone serializer helper.
- */
-export const serializeRequest = serializeChatCompletionRequest;
+export function serializeRequest(payload: ChatCompletionPayload): Buffer {
+  return serializeChatCompletionRequest(payload);
+}
